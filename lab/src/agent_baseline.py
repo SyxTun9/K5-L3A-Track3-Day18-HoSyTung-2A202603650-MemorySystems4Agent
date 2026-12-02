@@ -4,8 +4,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from config import LabConfig, load_config
-from memory_store import estimate_tokens
+from memory_store import estimate_tokens, extract_profile_updates
 from model_provider import build_chat_model
+from vi_text import normalize_text
 
 
 @dataclass
@@ -16,72 +17,101 @@ class SessionState:
 
 
 class BaselineAgent:
-    """TODO CP2: implement Agent A.
-
-    Requirements:
-    - Within-session memory only
-    - No persistent `User.md`
-    - Should forget long-term facts across new threads
-    """
+    """Agent A: within-session memory only, no persistent `User.md`, no compaction."""
 
     def __init__(self, config: LabConfig | None = None, force_offline: bool = False) -> None:
         self.config = config or load_config()
         self.force_offline = force_offline
         self.sessions: dict[str, SessionState] = {}
-
-        # (Tuỳ chọn, bonus) bật live mode khi config cho phép, ví dụ:
-        # if not force_offline and self.config.live_mode:
-        #     self.langchain_agent = self._maybe_build_langchain_agent()
         self.langchain_agent = None
 
     def reply(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
-        """TODO CP2: return the agent response and token accounting.
-
-        Pseudocode:
-        - If a live agent exists, call the live path.
-        - Otherwise use a deterministic offline path.
-
-        Return contract (dùng chung cho benchmark và chấm tự động):
-        - trả về `dict` có ít nhất key `"response"` (str): câu trả lời của agent
-        - có thể thêm key khác, ví dụ `"prompt_tokens"`, `"mode"`
-        """
-
-        raise NotImplementedError
+        del user_id  # Baseline intentionally does not share memory across threads by user_id.
+        return self._reply_offline(thread_id, message)
 
     def token_usage(self, thread_id: str) -> int:
-        # TODO CP2: return cumulative agent token count for one thread.
-        raise NotImplementedError
+        session = self.sessions.get(thread_id)
+        return session.token_usage if session else 0
 
     def prompt_token_usage(self, thread_id: str) -> int:
-        # TODO CP2: estimate how much prompt context this baseline kept processing.
-        raise NotImplementedError
+        session = self.sessions.get(thread_id)
+        return session.prompt_tokens_processed if session else 0
 
     def compaction_count(self, thread_id: str) -> int:
-        # Baseline has no compact memory.
+        del thread_id
         return 0
 
     def memory_file_size(self, user_id: str) -> int:
-        # Baseline has no persistent memory file, so memory growth is always 0.
+        del user_id
         return 0
 
     def _reply_offline(self, thread_id: str, message: str) -> dict[str, Any]:
-        """TODO CP2: implement a simple offline behavior.
+        session = self.sessions.setdefault(thread_id, SessionState())
+        session.messages.append({"role": "user", "content": message})
 
-        Suggested behavior:
-        - Store the new user message in the session
-        - Generate a short deterministic reply
-        - Update token counts
-        - Never remember facts across different thread ids
-        """
+        turn_prompt_tokens = sum(estimate_tokens(m["content"]) for m in session.messages)
+        session.prompt_tokens_processed += turn_prompt_tokens
 
-        raise NotImplementedError
+        reply_text = self._generate_within_thread_reply(session, message)
+        session.messages.append({"role": "assistant", "content": reply_text})
+
+        session.token_usage += estimate_tokens(message) + estimate_tokens(reply_text)
+        return {
+            "response": reply_text,
+            "prompt_tokens": turn_prompt_tokens,
+            "mode": "offline",
+        }
+
+    def _generate_within_thread_reply(self, session: SessionState, message: str) -> str:
+        low = normalize_text(message).casefold()
+        is_query = "?" in low or any(
+            kw in low
+            for kw in (
+                "tên gì",
+                "tên mình",
+                "ở đâu",
+                "nghề gì",
+                "đồ uống",
+                "món ăn",
+                "nuôi con gì",
+                "style",
+                "nhắc lại",
+                "tóm tắt",
+            )
+        )
+        if not is_query:
+            return "Mình đã ghi nhận trong phiên hiện tại."
+
+        # Gather facts only from earlier user messages in this same thread.
+        thread_facts: dict[str, str] = {}
+        for msg in session.messages[:-1]:
+            if msg["role"] == "user":
+                thread_facts.update(extract_profile_updates(msg["content"]))
+
+        if not thread_facts:
+            return "Mình chưa có thông tin đó trong cuộc hội thoại hiện tại."
+
+        parts: list[str] = []
+        if ("tên" in low or "là ai" in low or "tóm tắt" in low) and "name" in thread_facts:
+            parts.append(f"Tên của bạn là {thread_facts['name']}")
+        if ("ở đâu" in low or "nơi ở" in low) and "location" in thread_facts:
+            parts.append(f"Nơi ở hiện tại là {thread_facts['location']}")
+        if ("nghề" in low or "tóm tắt" in low) and "profession" in thread_facts:
+            parts.append(f"Nghề nghiệp hiện tại là {thread_facts['profession']}")
+        if ("style" in low or "kiểu trả lời" in low) and "response_style" in thread_facts:
+            parts.append(f"Style trả lời mong muốn là {thread_facts['response_style']}")
+        if ("mối quan tâm" in low or "tóm tắt" in low) and "interests" in thread_facts:
+            parts.append(f"Mối quan tâm kỹ thuật là {thread_facts['interests']}")
+        if "đồ uống" in low and "favorite_drink" in thread_facts:
+            parts.append(f"Đồ uống yêu thích là {thread_facts['favorite_drink']}")
+        if "món ăn" in low and "favorite_food" in thread_facts:
+            parts.append(f"Món ăn yêu thích là {thread_facts['favorite_food']}")
+        if ("nuôi" in low or "thú cưng" in low) and "pet" in thread_facts:
+            parts.append(f"Thú cưng của bạn là {thread_facts['pet']}")
+
+        if parts:
+            return ". ".join(parts) + "."
+        return "Mình chưa có thông tin đó trong cuộc hội thoại hiện tại."
 
     def _maybe_build_langchain_agent(self):
-        """TUỲ CHỌN (bonus live mode) — bỏ qua được nếu chỉ làm offline.
-
-        Optionally wire `create_agent` + `InMemorySaver` here.
-
-        Use `build_chat_model(self.config.model)` so the baseline can run with any supported provider.
-        """
-
         raise NotImplementedError
